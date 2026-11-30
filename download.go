@@ -471,14 +471,14 @@ func availableSubtitleLangs(tracks map[string]*Subtitle) []string {
 }
 
 func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLangs, ccLangs []string, videoQuality, audioQuality *string, baseDirectory string) (err error) {
-	cleanSeriesTitle := sanitizeFilename(info.EpisodeMetadata.SeriesTitle)
+	cleanSeriesTitle := truncateFilename(sanitizeFilename(info.EpisodeMetadata.SeriesTitle), maxFilenameBytes)
 	cleanEpisodeTitle := sanitizeFilename(info.Title)
 
 	if _, err := os.Stat(filepath.Join(baseDirectory, cleanSeriesTitle)); err != nil {
 		_ = os.MkdirAll(filepath.Join(baseDirectory, cleanSeriesTitle), 0777)
 	}
 
-	outputFile := filepath.Join(baseDirectory, cleanSeriesTitle, fmt.Sprintf("%s S%02dE%02d - %s [%s].mkv",
+	outputFile := filepath.Join(baseDirectory, cleanSeriesTitle, episodeFilename(
 		cleanSeriesTitle,
 		info.EpisodeMetadata.SeasonNumber,
 		info.EpisodeMetadata.EpisodeNumber,
