@@ -75,3 +75,60 @@ func TestParseUrl(t *testing.T) {
 		})
 	}
 }
+
+func episodeNumbers(episodes []SeasonEpisode) []int {
+	out := []int{}
+	for _, e := range episodes {
+		out = append(out, e.EpisodeNumber)
+	}
+	return out
+}
+
+func makeEpisodes(numbers ...int) []SeasonEpisode {
+	var out []SeasonEpisode
+	for _, n := range numbers {
+		out = append(out, SeasonEpisode{EpisodeNumber: n})
+	}
+	return out
+}
+
+func TestEpisodesFrom(t *testing.T) {
+	check := func(name string, got []SeasonEpisode, want ...int) {
+		t.Helper()
+		g := episodeNumbers(got)
+		if len(g) != len(want) {
+			t.Fatalf("%s: got %v, want %v", name, g, want)
+		}
+		for i := range g {
+			if g[i] != want[i] {
+				t.Fatalf("%s: got %v, want %v", name, g, want)
+			}
+		}
+	}
+
+	// Disabled: everything is kept.
+	started := false
+	check("disabled", episodesFrom(makeEpisodes(1, 2, 3), 0, &started), 1, 2, 3)
+
+	// Continuous numbering across seasons: earlier seasons are skipped whole.
+	started = false
+	check("continuous s1", episodesFrom(makeEpisodes(1, 2, 3), 5, &started))
+	check("continuous s2", episodesFrom(makeEpisodes(4, 5, 6), 5, &started), 5, 6)
+	check("continuous s3", episodesFrom(makeEpisodes(7, 8), 5, &started), 7, 8)
+
+	// Per-season numbering: later seasons are kept whole once started.
+	started = false
+	check("per-season s1", episodesFrom(makeEpisodes(1, 2, 3), 2, &started), 2, 3)
+	check("per-season s2", episodesFrom(makeEpisodes(1, 2, 3), 2, &started), 1, 2, 3)
+
+	// The exact number is missing: start at the next one.
+	started = false
+	check("gap", episodesFrom(makeEpisodes(1, 2, 6, 7), 4, &started), 6, 7)
+
+	// Nothing reaches the number.
+	started = false
+	check("none", episodesFrom(makeEpisodes(1, 2), 9, &started))
+	if started {
+		t.Fatal("none: started should stay false")
+	}
+}
