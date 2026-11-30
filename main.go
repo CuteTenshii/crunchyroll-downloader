@@ -17,6 +17,7 @@ var (
 	videoQuality  = flag.String("video-quality", "1080p", "Video quality")
 	audioQuality  = flag.String("audio-quality", "192k", "Audio quality")
 	seasonNumber  = flag.Int("season", 0, "Season number. Not used if an episode link is entered")
+	fromEpisode   = flag.Int("from-episode", 0, "Skip episodes until this episode number is reached, then download it and everything after. Not used if an episode link is entered")
 	etpRt         = flag.String("etp-rt", "", "The \"etp_rt\" cookie value of your account")
 	debug         = flag.Bool("debug-manifest", false, "Log raw episode playback JSON and manifest XML")
 	downloadDelay = flag.Duration("download-delay", 0, "Minimum delay between episode downloads, to help avoid Crunchyroll's rate limiting (e.g. \"30s\", \"2m\")")
@@ -64,6 +65,24 @@ func parseUrl(url string) (contentType, contentId string) {
 	return "", ""
 }
 
+// episodesFrom drops the leading episodes numbered below from. Once an episode
+// numbered from or higher has been seen, *started is set and every later call
+// returns its episodes untouched, so the following seasons are kept whole
+// whether the series numbers its episodes per season or continuously.
+func episodesFrom(episodes []SeasonEpisode, from int, started *bool) []SeasonEpisode {
+	if *started || from <= 0 {
+		*started = true
+		return episodes
+	}
+	for i, episode := range episodes {
+		if episode.EpisodeNumber >= from {
+			*started = true
+			return episodes[i:]
+		}
+	}
+	return nil
+}
+
 func processUrl(url string) {
 	contentType, contentId := parseUrl(url)
 	if contentType == "" || contentId == "" {
@@ -103,14 +122,29 @@ func processUrl(url string) {
 				return
 			}
 
-			episodes := getSeasonEpisodes(seasonId, primaryAudio, primarySubs)
+			started := false
+			episodes := episodesFrom(getSeasonEpisodes(seasonId, primaryAudio, primarySubs), *fromEpisode, &started)
+			if len(episodes) == 0 {
+				fmt.Printf("Season %v has no episode %v or later, nothing to download\n", *seasonNumber, *fromEpisode)
+				return
+			}
 			downloadSeason(videoQuality, audioQuality, audioLangs, subsLangs, ccLangs, episodes, *output)
 		} else {
 			print("No season number specified, downloading all seasons...\n")
 
+			started := false
 			for _, season := range seasons {
-				episodes := getSeasonEpisodes(season.ID, primaryAudio, primarySubs)
+				episodes := episodesFrom(getSeasonEpisodes(season.ID, primaryAudio, primarySubs), *fromEpisode, &started)
+				if len(episodes) == 0 {
+					if *fromEpisode > 0 {
+						fmt.Printf("Skipping season %v (before episode %v)\n", season.SeasonNumber, *fromEpisode)
+					}
+					continue
+				}
 				downloadSeason(videoQuality, audioQuality, audioLangs, subsLangs, ccLangs, episodes, *output)
+			}
+			if !started {
+				fmt.Printf("No episode %v or later found, nothing to download\n", *fromEpisode)
 			}
 		}
 	}

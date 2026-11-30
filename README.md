@@ -50,6 +50,8 @@ Usage of ./crunchyroll-downloader:
         The "etp_rt" cookie value of your account
   -file string
         Path to a text file with one URL per line
+  -from-episode int
+        Skip episodes until this episode number is reached, then download it and everything after. Not used if an episode link is entered
   -season int
         Season number. Not used if an episode link is entered
   -subs-lang string
@@ -84,6 +86,12 @@ Add `ALL` to any language list to include every available language; listed langu
 ```shell
 ./crunchyroll-downloader --url https://www.crunchyroll.com/watch/GE00198973JAJP/dawn-and-confusion --etp-rt replace_this --audio-lang ja-JP,ALL --subs-lang fr-FR,ALL --cc-lang ALL
 ```
+
+To start partway through a series, skipping everything before a given episode number (that episode and all later ones, including the following seasons, are downloaded):
+```shell
+./crunchyroll-downloader --url https://www.crunchyroll.com/series/GJ0H7Q5ZJ/hells-paradise --etp-rt replace_this --from-episode 8
+```
+Episode numbers are the ones Crunchyroll shows. Combine with `--season` to start partway through that season only.
 
 If you're getting rate-limited while downloading a season/batch, wait at least this long between each episode:
 ```shell
