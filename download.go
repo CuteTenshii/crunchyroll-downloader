@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	runtimedebug "runtime/debug"
 	"sort"
 	"strings"
@@ -481,7 +482,13 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 	nameFormat := "%s S%02dE%02d - %s [%s].mkv"
 	season, episode := info.EpisodeMetadata.SeasonNumber, info.EpisodeMetadata.EpisodeNumber
 	overhead := len(fmt.Sprintf(nameFormat, cleanSeriesTitle, season, episode, "", *videoQuality))
-	cleanEpisodeTitle = truncateFilename(cleanEpisodeTitle, 255-overhead)
+	limit := 255
+	if runtime.GOOS == "windows" {
+		// Explorer and Windows PowerShell can't handle full paths over 259 characters.
+		dir, _ := filepath.Abs(filepath.Join(baseDirectory, cleanSeriesTitle))
+		limit = min(limit, 259-len(dir)-1)
+	}
+	cleanEpisodeTitle = truncateFilename(cleanEpisodeTitle, limit-overhead)
 
 	outputFile := filepath.Join(baseDirectory, cleanSeriesTitle,
 		fmt.Sprintf(nameFormat, cleanSeriesTitle, season, episode, cleanEpisodeTitle, *videoQuality))
