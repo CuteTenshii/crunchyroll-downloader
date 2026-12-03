@@ -3,6 +3,7 @@ package main
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var languageNames = map[string]string{
@@ -81,4 +82,17 @@ func sanitizeFilename(name string) string {
 	res := illegalFilenameChars.ReplaceAllString(name, "_")
 	res = underscoreRuns.ReplaceAllString(res, "_")
 	return strings.TrimRight(res, " .")
+}
+
+// truncateFilename cuts name to at most maxBytes bytes without splitting a
+// multi-byte character, then re-trims trailing spaces and dots.
+func truncateFilename(name string, maxBytes int) string {
+	if len(name) <= maxBytes {
+		return name
+	}
+	maxBytes = max(maxBytes, 0)
+	for maxBytes > 0 && !utf8.RuneStart(name[maxBytes]) {
+		maxBytes--
+	}
+	return strings.TrimRight(name[:maxBytes], " .")
 }

@@ -478,13 +478,13 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 		_ = os.MkdirAll(filepath.Join(baseDirectory, cleanSeriesTitle), 0777)
 	}
 
-	outputFile := filepath.Join(baseDirectory, cleanSeriesTitle, fmt.Sprintf("%s S%02dE%02d - %s [%s].mkv",
-		cleanSeriesTitle,
-		info.EpisodeMetadata.SeasonNumber,
-		info.EpisodeMetadata.EpisodeNumber,
-		cleanEpisodeTitle,
-		*videoQuality,
-	))
+	nameFormat := "%s S%02dE%02d - %s [%s].mkv"
+	season, episode := info.EpisodeMetadata.SeasonNumber, info.EpisodeMetadata.EpisodeNumber
+	overhead := len(fmt.Sprintf(nameFormat, cleanSeriesTitle, season, episode, "", *videoQuality))
+	cleanEpisodeTitle = truncateFilename(cleanEpisodeTitle, 255-overhead)
+
+	outputFile := filepath.Join(baseDirectory, cleanSeriesTitle,
+		fmt.Sprintf(nameFormat, cleanSeriesTitle, season, episode, cleanEpisodeTitle, *videoQuality))
 
 	if _, statErr := os.Stat(outputFile); statErr == nil {
 		fmt.Printf("Episode %v is already downloaded, skipping...\n", info.EpisodeMetadata.EpisodeNumber)

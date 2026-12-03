@@ -32,3 +32,26 @@ func TestSanitizeFilename(t *testing.T) {
 		})
 	}
 }
+
+func TestTruncateFilename(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		max  int
+		want string
+	}{
+		{"fits untouched", "abc", 3, "abc"},
+		{"cut to limit", "abcdef", 4, "abcd"},
+		{"no split mid-rune", "aé", 2, "a"},
+		{"trailing space trimmed", "ab cd", 3, "ab"},
+		{"negative budget", "abc", -5, ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := truncateFilename(tc.in, tc.max); got != tc.want {
+				t.Errorf("truncateFilename(%q, %d) = %q, want %q", tc.in, tc.max, got, tc.want)
+			}
+		})
+	}
+}
