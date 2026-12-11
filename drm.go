@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/Eyevinn/mp4ff/mp4"
@@ -133,39 +134,97 @@ func sendChallenge(contentId, videoToken string, challenge []byte) ([]byte, erro
 	return decoded, nil
 }
 
-func getWidevineDevice() (*widevine.Device, error) {
-	var clientID []byte
-	var privateKey []byte
-	files, _ := os.ReadDir(".")
-	for _, file := range files {
-		if strings.HasSuffix(file.Name(), ".wvd") {
-			wvd, err := os.Open(file.Name())
-			if err != nil {
-				return nil, err
-			}
+// devicePathOverride is the device file passed with -wvd. When set it is used
+// verbatim for both -check and downloads instead of scanning for device files.
+var devicePathOverride string
 
-			return widevine.NewDevice(widevine.FromWVD(io.NopCloser(wvd)))
-		} else if file.Name() == "client_id.bin" {
-			f, err := os.Open("client_id.bin")
-			if err != nil {
-				return nil, err
-			}
-			defer f.Close()
-
-			clientID, err = io.ReadAll(f)
-		} else if file.Name() == "private_key.pem" {
-			f, err := os.Open("private_key.pem")
-			if err != nil {
-				return nil, err
-			}
-			defer f.Close()
-
-			privateKey, err = io.ReadAll(f)
-			break
-		}
+// loadWidevineDeviceFrom loads a device from an explicit path. A .wvd file is
+// used directly; a client_id.bin or private_key.pem path is completed with its
+// sibling so either half of the pair can be pointed at.
+func loadWidevineDeviceFrom(path string) (*widevine.Device, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%s is a directory, expected a device file", path)
 	}
 
-	if len(clientID) > 0 && len(privateKey) > 0 {
+	base := filepath.Base(path)
+	switch {
+	case strings.EqualFold(filepath.Ext(base), ".wvd"):
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		return widevine.NewDevice(widevine.FromWVD(file))
+
+	case base == "client_id.bin", base == "private_key.pem":
+		dir := filepath.Dir(path)
+		clientIDPath := filepath.Join(dir, "client_id.bin")
+		privateKeyPath := filepath.Join(dir, "private_key.pem")
+
+		clientID, err := os.ReadFile(clientIDPath)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", clientIDPath, err)
+		}
+		privateKey, err := os.ReadFile(privateKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", privateKeyPath, err)
+		}
+		return widevine.NewDevice(widevine.FromRaw(clientID, privateKey))
+
+	default:
+		return nil, fmt.Errorf("%s is not a .wvd file, client_id.bin, or private_key.pem", path)
+	}
+}
+
+// findWidevineFiles reports which Widevine device files exist in the current
+// directory. A single .wvd wins over the client_id.bin/private_key.pem pair, and
+// the first .wvd in directory order is used, matching how the downloader has
+// always resolved the device.
+func findWidevineFiles() (wvd, clientID, privateKey string) {
+	files, _ := os.ReadDir(".")
+	for _, file := range files {
+		name := file.Name()
+		switch {
+		case wvd == "" && strings.HasSuffix(name, ".wvd"):
+			wvd = name
+		case clientID == "" && name == "client_id.bin":
+			clientID = name
+		case privateKey == "" && name == "private_key.pem":
+			privateKey = name
+		}
+	}
+	return wvd, clientID, privateKey
+}
+
+func getWidevineDevice() (*widevine.Device, error) {
+	if devicePathOverride != "" {
+		return loadWidevineDeviceFrom(devicePathOverride)
+	}
+
+	wvdPath, clientIDPath, privateKeyPath := findWidevineFiles()
+
+	if wvdPath != "" {
+		wvd, err := os.Open(wvdPath)
+		if err != nil {
+			return nil, err
+		}
+		defer wvd.Close()
+		return widevine.NewDevice(widevine.FromWVD(wvd))
+	}
+
+	if clientIDPath != "" && privateKeyPath != "" {
+		clientID, err := os.ReadFile(clientIDPath)
+		if err != nil {
+			return nil, err
+		}
+		privateKey, err := os.ReadFile(privateKeyPath)
+		if err != nil {
+			return nil, err
+		}
 		return widevine.NewDevice(widevine.FromRaw(clientID, privateKey))
 	}
 

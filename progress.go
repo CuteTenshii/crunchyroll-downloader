@@ -51,9 +51,17 @@ type progressBar struct {
 // newProgressBar registers a bar for a download. Callers that do not know the
 // total until after the first response may pass 0 and use setTotal later.
 func newProgressBar(title string, total int64, label string) *progressBar {
+	b := &progressBar{title: title, total: total, label: label}
+	if quietOutput() {
+		// Headless/JSON callers get a single line per track instead of an
+		// in-place bar, so the bar is tracked but never registered for drawing.
+		emitPlain("%s: started", title)
+		emit("track_start", map[string]any{"title": title, "total": total})
+		return b
+	}
+
 	progressRenderer.mu.Lock()
 	defer progressRenderer.mu.Unlock()
-	b := &progressBar{title: title, total: total, label: label}
 	progressRenderer.bars = append(progressRenderer.bars, b)
 	renderLocked()
 	return b
@@ -92,6 +100,12 @@ func (b *progressBar) update(current, bytes int64) {
 
 // finish removes the bar from the display, leaving the remaining bars redrawn.
 func (b *progressBar) finish() {
+	if quietOutput() {
+		emitPlain("%s: finished", b.title)
+		emit("track_done", map[string]any{"title": b.title, "current": b.current, "total": b.total})
+		return
+	}
+
 	progressRenderer.mu.Lock()
 	defer progressRenderer.mu.Unlock()
 	for i, bar := range progressRenderer.bars {
