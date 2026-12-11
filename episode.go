@@ -91,6 +91,9 @@ func getEpisode(id string) (Episode, error) {
 			fmt.Printf(" (%s)", episode.Reason)
 		}
 		fmt.Println()
+		if strings.Contains(string(episode.Error), "TOO_MANY_ACTIVE_STREAMS") {
+			fmt.Println("Your account already has as many streams open as its plan allows. Close Crunchyroll on your other devices, lower -max-streams, or wait a few minutes for streams left over from an earlier run to expire.")
+		}
 		if strings.HasPrefix(string(episode.Error), "429") {
 			fmt.Println("Crunchyroll is rate-limiting this account. Wait a while before retrying, or use a different account.")
 			return Episode{}, fmt.Errorf("playback error: %s: %w", episode.Error, ErrRateLimited)
