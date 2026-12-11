@@ -5,9 +5,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
+	runtimedebug "runtime/debug"
 	"strings"
 )
+
+// defaultMemoryLimit is a soft Go runtime memory target applied when the user
+// has not explicitly configured GOMEMLIMIT, keeping RSS bounded during heavy
+// concurrent segment downloads without throttling normal streaming.
+const defaultMemoryLimit = 256 << 20 // 256 MiB
 
 var (
 	token         = ""
@@ -117,6 +124,13 @@ func processUrl(url string) {
 }
 
 func main() {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		runtimedebug.SetMemoryLimit(defaultMemoryLimit)
+	}
+	if t, ok := http.DefaultTransport.(*http.Transport); ok && t.MaxIdleConnsPerHost < maxWorkers*2 {
+		t.MaxIdleConnsPerHost = maxWorkers * 2
+	}
+
 	url := flag.String("url", "", "URL of the episode/season to download")
 	urlsFile := flag.String("file", "", "Path to a text file with one URL per line")
 	flag.Parse()
@@ -157,7 +171,6 @@ func main() {
 			fmt.Printf("Failed to open URLs file: %s\n", err)
 			os.Exit(1)
 		}
-		defer file.Close()
 
 		scanner := bufio.NewScanner(file)
 		var urls []string
@@ -167,6 +180,7 @@ func main() {
 				urls = append(urls, line)
 			}
 		}
+		_ = file.Close()
 
 		fmt.Printf("Found %d URLs to download\n\n", len(urls))
 		for i, u := range urls {

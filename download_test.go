@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/unki2aut/go-mpd"
 )
 
 // segmentURLs builds n placeholder urls whose index is recoverable by indexOf.
@@ -418,5 +424,316 @@ func TestAdditionalVersionGUIDs(t *testing.T) {
 	got := additionalVersionGUIDs(available, []string{"ja-guid"})
 	if want := []string{"en-guid", "fr-guid"}; !slices.Equal(got, want) {
 		t.Fatalf("additionalVersionGUIDs() = %v, want %v", got, want)
+	}
+}
+
+func TestGetFilenameClosesHandle(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMP", tmpDir)
+	t.Setenv("TEMP", tmpDir)
+	t.Setenv("TMPDIR", tmpDir)
+
+	height := uint64(1080)
+	bw := uint64(192000)
+
+	cases := []struct {
+		name      string
+		set       *mpd.AdaptationSet
+		subExt    string
+		wantExt   string
+		wantEmpty bool
+	}{
+		{name: "default sub", set: nil, subExt: "", wantExt: ".ass"},
+		{name: "vtt sub", set: nil, subExt: "vtt", wantExt: ".vtt"},
+		{
+			name: "video",
+			set: &mpd.AdaptationSet{
+				Representations: []mpd.Representation{{Height: &height}},
+			},
+			wantExt: ".mp4",
+		},
+		{
+			name: "audio",
+			set: &mpd.AdaptationSet{
+				Representations: []mpd.Representation{{Bandwidth: &bw}},
+			},
+			wantExt: ".mp3",
+		},
+		{
+			name:      "empty adaptation set",
+			set:       &mpd.AdaptationSet{},
+			wantEmpty: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name := getFilename(tc.set, tc.subExt)
+			if tc.wantEmpty {
+				if name != "" {
+					_ = os.Remove(name)
+					t.Fatalf("getFilename() = %q, want empty", name)
+				}
+				return
+			}
+			if name == "" {
+				t.Fatal("getFilename() returned empty path")
+			}
+			if !strings.HasSuffix(name, tc.wantExt) {
+				_ = os.Remove(name)
+				t.Fatalf("getFilename() = %q, want suffix %q", name, tc.wantExt)
+			}
+			if _, err := os.Stat(name); err != nil {
+				t.Fatalf("temp file %q does not exist: %v", name, err)
+			}
+			// On Windows, removing a file whose handle was leaked by os.CreateTemp
+			// fails with a sharing violation.
+			if err := os.Remove(name); err != nil {
+				t.Fatalf("os.Remove(%q) failed (leaked open handle?): %v", name, err)
+			}
+		})
+	}
+}
+
+type errReader struct {
+	data []byte
+	pos  int
+	err  error
+}
+
+func (r *errReader) Read(p []byte) (int, error) {
+	if r.pos < len(r.data) {
+		n := copy(p, r.data[r.pos:])
+		r.pos += n
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestReadResponseBody(t *testing.T) {
+	payload := bytes.Repeat([]byte("abcdefgh"), 16*1024) // 128 KiB
+
+	t.Run("exact content length avoids over-allocation", func(t *testing.T) {
+		got, err := readResponseBody(bytes.NewReader(payload), int64(len(payload)))
+		if err != nil {
+			t.Fatalf("readResponseBody() error = %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("body mismatch: got %d bytes, want %d", len(got), len(payload))
+		}
+		if cap(got) != len(payload) {
+			t.Fatalf("cap(got) = %d, want exact %d (no 2x doubling)", cap(got), len(payload))
+		}
+	})
+
+	t.Run("unknown content length", func(t *testing.T) {
+		got, err := readResponseBody(bytes.NewReader(payload), -1)
+		if err != nil {
+			t.Fatalf("readResponseBody(-1) error = %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("body mismatch: got %d bytes, want %d", len(got), len(payload))
+		}
+	})
+
+	t.Run("body larger than hint", func(t *testing.T) {
+		got, err := readResponseBody(bytes.NewReader(payload), 1024)
+		if err != nil {
+			t.Fatalf("readResponseBody(small hint) error = %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("body mismatch: got %d bytes, want %d", len(got), len(payload))
+		}
+	})
+
+	t.Run("body shorter than hint with EOF", func(t *testing.T) {
+		short := []byte("hello world")
+		got, err := readResponseBody(bytes.NewReader(short), 4096)
+		if err != nil {
+			t.Fatalf("readResponseBody(short) error = %v", err)
+		}
+		if !bytes.Equal(got, short) {
+			t.Fatalf("got %q, want %q", got, short)
+		}
+	})
+
+	t.Run("propagates reader error on truncation", func(t *testing.T) {
+		r := &errReader{data: []byte("partial"), err: io.ErrUnexpectedEOF}
+		_, err := readResponseBody(r, 1024)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("err = %v, want io.ErrUnexpectedEOF", err)
+		}
+	})
+
+	t.Run("caps bogus huge content length", func(t *testing.T) {
+		small := []byte("tiny")
+		got, err := readResponseBody(bytes.NewReader(small), 1<<40)
+		if err != nil {
+			t.Fatalf("readResponseBody(huge hint) error = %v", err)
+		}
+		if !bytes.Equal(got, small) {
+			t.Fatalf("got %q, want %q", got, small)
+		}
+		if cap(got) > maxBodyPrealloc {
+			t.Fatalf("cap(got) = %d, exceeded maxBodyPrealloc %d", cap(got), maxBodyPrealloc)
+		}
+	})
+}
+
+func TestDownloadPartPreallocAndRetry(t *testing.T) {
+	oldDelay := partRetryDelay
+	partRetryDelay = time.Millisecond
+	t.Cleanup(func() { partRetryDelay = oldDelay })
+
+	want := bytes.Repeat([]byte{0x5A}, 256*1024)
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			w.Header().Set("Content-Length", strconv.Itoa(len(want)))
+			_, _ = w.Write(want)
+		case "/flaky":
+			if attempts.Add(1) < 3 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(want)))
+			_, _ = w.Write(want)
+		case "/chunked":
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write(want[:1024])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = w.Write(want[1024:])
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	got, err := downloadPart(srv.URL + "/ok")
+	if err != nil {
+		t.Fatalf("downloadPart(/ok) error = %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("downloadPart(/ok) body mismatch: got %d bytes, want %d", len(got), len(want))
+	}
+	if cap(got) != len(want) {
+		t.Fatalf("downloadPart(/ok) cap = %d, want exact %d", cap(got), len(want))
+	}
+
+	got, err = downloadPart(srv.URL + "/flaky")
+	if err != nil {
+		t.Fatalf("downloadPart(/flaky) error = %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("downloadPart(/flaky) body mismatch")
+	}
+	if n := attempts.Load(); n != 3 {
+		t.Fatalf("flaky attempts = %d, want 3", n)
+	}
+
+	got, err = downloadPart(srv.URL + "/chunked")
+	if err != nil {
+		t.Fatalf("downloadPart(/chunked) error = %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("downloadPart(/chunked) body mismatch")
+	}
+}
+
+func TestDownloadSubsStreamsToFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMP", tmpDir)
+	t.Setenv("TEMP", tmpDir)
+	t.Setenv("TMPDIR", tmpDir)
+
+	const subContent = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, subContent)
+	}))
+	defer srv.Close()
+
+	path, err := downloadSubs(srv.URL, "vtt")
+	if err != nil {
+		t.Fatalf("downloadSubs() error = %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error = %v", path, err)
+	}
+	if string(got) != subContent {
+		t.Fatalf("subtitle content = %q, want %q", got, subContent)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("os.Remove(%q) failed: %v", path, err)
+	}
+}
+
+func TestDownloadPartsCleansUpTempFilesOnError(t *testing.T) {
+	oldDelay := partRetryDelay
+	partRetryDelay = time.Millisecond
+	t.Cleanup(func() { partRetryDelay = oldDelay })
+
+	tmpDir := t.TempDir()
+	t.Setenv("TMP", tmpDir)
+	t.Setenv("TEMP", tmpDir)
+	t.Setenv("TMPDIR", tmpDir)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/init.mp4":
+			// Deliberately invalid MP4 so decryptMP4 fails after download finishes.
+			_, _ = w.Write([]byte("not-a-valid-mp4-init"))
+		case "/seg-00001.m4s":
+			_, _ = w.Write([]byte("segment-1-bytes"))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	baseURL := srv.URL + "/"
+	repID := "v1"
+	height := uint64(1080)
+	initTpl := "init.mp4"
+	mediaOK := "seg-$Number$.m4s"
+	mediaFail := "missing-$Number$.m4s"
+	rZero := int64(0)
+
+	makeSet := func(mediaTpl string) *mpd.AdaptationSet {
+		return &mpd.AdaptationSet{
+			Representations: []mpd.Representation{{Height: &height}},
+			SegmentTemplate: &mpd.SegmentTemplate{
+				Initialization: &initTpl,
+				Media:          &mediaTpl,
+				SegmentTimeline: &mpd.SegmentTimeline{
+					S: []*mpd.SegmentTimelineS{{R: &rZero}},
+				},
+			},
+		}
+	}
+
+	if _, err := downloadParts("test-decrypt-fail", &baseURL, &repID, makeSet(mediaOK), nil); err == nil {
+		t.Fatal("downloadParts(invalid mp4) returned nil, want decryptMP4 error")
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("leftover temp files after decryptMP4 failure: %v", entries)
+	}
+
+	if _, err := downloadParts("test-fetch-fail", &baseURL, &repID, makeSet(mediaFail), nil); err == nil {
+		t.Fatal("downloadParts(fetch fail) returned nil, want fetch error")
+	}
+	entries, err = os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("leftover temp files after segment fetch failure: %v", entries)
 	}
 }

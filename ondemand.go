@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -183,7 +185,11 @@ func downloadRange(url string, start, end int64) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	hint := resp.ContentLength
+	if hint <= 0 && end >= start {
+		hint = end - start + 1
+	}
+	return readResponseBody(resp.Body, hint)
 }
 
 // responseRange reports the total size of the resource and the byte offset at
@@ -259,13 +265,7 @@ func tempMediaFile(isVideo bool) string {
 	if isVideo {
 		pattern = "crdl-video-*.mp4"
 	}
-	f, err := os.CreateTemp("", pattern)
-	if err != nil {
-		return ""
-	}
-	name := f.Name()
-	f.Close()
-	return name
+	return createTempFilename(pattern)
 }
 
 // downloadOnDemandAdaptation finds the requested video or audio adaptation set,
@@ -316,20 +316,39 @@ func downloadOnDemandParts(title string, rep onDemandRepresentation, isVideo boo
 	}
 
 	filename := tempMediaFile(isVideo)
+	if filename == "" {
+		return "", errors.New("failed to create temporary media file")
+	}
+	keepOutput := false
+	defer func() {
+		if !keepOutput {
+			_ = os.Remove(filename)
+		}
+	}()
+
 	encPath := filename + ".enc"
 	encFile, err := os.Create(encPath)
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(encPath)
-	defer encFile.Close()
+	encCleaned := false
+	cleanupEnc := func() {
+		if encCleaned {
+			return
+		}
+		encCleaned = true
+		_ = encFile.Close()
+		_ = os.Remove(encPath)
+	}
+	defer cleanupEnc()
 
-	if _, err = encFile.Write(initData); err != nil {
+	encBuf := bufio.NewWriterSize(encFile, ioBufferSize)
+	if _, err = encBuf.Write(initData); err != nil {
 		return "", fmt.Errorf("writing init segment: %w", err)
 	}
 
 	bar := newProgressBar(title, 0, "")
-	if err = streamRange(encFile, rep.BaseURL, indexStart, func(current, total int64) {
+	if err = streamRange(encBuf, rep.BaseURL, indexStart, func(current, total int64) {
 		bar.setTotal(total)
 		bar.update(current, current)
 	}); err != nil {
@@ -337,6 +356,10 @@ func downloadOnDemandParts(title string, rep onDemandRepresentation, isVideo boo
 		return "", err
 	}
 	bar.finish()
+	if err = encBuf.Flush(); err != nil {
+		return "", fmt.Errorf("flushing %s: %w", encPath, err)
+	}
+	encBuf = nil
 
 	if _, err = encFile.Seek(0, io.SeekStart); err != nil {
 		return "", fmt.Errorf("rewinding %s: %w", encPath, err)
@@ -346,11 +369,29 @@ func downloadOnDemandParts(title string, rep onDemandRepresentation, isVideo boo
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	fileClosed := false
+	defer func() {
+		if !fileClosed {
+			_ = file.Close()
+		}
+	}()
 
-	if err = decryptMP4(initData, encFile, keys, file); err != nil {
-		return "", fmt.Errorf("decryptMP4: %w", err)
+	outBuf := bufio.NewWriterSize(file, ioBufferSize)
+	decryptErr := decryptMP4(initData, encFile, keys, outBuf)
+	initData = nil
+	cleanupEnc()
+	if decryptErr != nil {
+		return "", fmt.Errorf("decryptMP4: %w", decryptErr)
+	}
+	if err = outBuf.Flush(); err != nil {
+		return "", fmt.Errorf("flushing %s: %w", filename, err)
+	}
+	outBuf = nil
+	fileClosed = true
+	if err = file.Close(); err != nil {
+		return "", fmt.Errorf("closing %s: %w", filename, err)
 	}
 
+	keepOutput = true
 	return filename, nil
 }

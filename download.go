@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -18,7 +19,67 @@ import (
 	"github.com/unki2aut/go-mpd"
 )
 
-const maxWorkers = 10
+const (
+	maxWorkers = 8
+	// maxBufferedSegments bounds how many segments may be resident in memory at
+	// once, counting both in-flight downloads and payloads still waiting to be
+	// written. Without it the workers race arbitrarily far ahead of the sequential
+	// writer whenever an early segment is slow, which is what exhausted memory on
+	// movie-length titles.
+	maxBufferedSegments = maxWorkers + 4
+	// maxConcurrentTracks caps how many media tracks (video + audio dubs) download
+	// and decrypt simultaneously so multi-dub (--audio-lang ALL) episodes do not
+	// multiply worker pools, segment buffers, and parsed manifests by every dub.
+	maxConcurrentTracks = 3
+	// ioBufferSize sizes the bufio.Writer wrappers around temporary .enc and
+	// decrypted output files.
+	ioBufferSize = 256 * 1024
+	// maxBodyPrealloc caps pre-allocation from untrusted Content-Length headers.
+	maxBodyPrealloc = 32 << 20
+)
+
+// partRetryDelay is the base sleep multiplier between downloadPart retries.
+var partRetryDelay = 2 * time.Second
+
+// readResponseBody reads r to EOF like io.ReadAll, but pre-sizes the buffer
+// from contentLength when known so segment downloads avoid repeated 2x slice
+// doubling allocations and oversized backing arrays.
+func readResponseBody(r io.Reader, contentLength int64) ([]byte, error) {
+	if contentLength <= 0 {
+		return io.ReadAll(r)
+	}
+	hint := contentLength
+	if hint > maxBodyPrealloc {
+		hint = maxBodyPrealloc
+	}
+	buf := make([]byte, 0, hint)
+	for {
+		if len(buf) == cap(buf) {
+			// Probe for EOF before growing buf so an exact Content-Length
+			// response remains a single exact-sized allocation.
+			var probe [1]byte
+			n, err := r.Read(probe[:])
+			if n > 0 {
+				buf = append(buf, probe[:n]...)
+			}
+			if err != nil {
+				if err == io.EOF {
+					err = nil
+				}
+				return buf, err
+			}
+			continue
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			return buf, err
+		}
+	}
+}
 
 func buildUrl(base, representationId, file string, partNum *int64) string {
 	if partNum != nil {
@@ -32,7 +93,7 @@ func downloadPart(url string) ([]byte, error) {
 	maxRetries := 5
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * 2 * time.Second)
+			time.Sleep(time.Duration(attempt) * partRetryDelay)
 		}
 
 		req, err := http.NewRequest(http.MethodGet, url, nil)
@@ -57,7 +118,7 @@ func downloadPart(url string) ([]byte, error) {
 			return nil, fmt.Errorf("failed after %d retries, status: %d", maxRetries, resp.StatusCode)
 		}
 
-		body, err := io.ReadAll(resp.Body)
+		body, err := readResponseBody(resp.Body, resp.ContentLength)
 		resp.Body.Close()
 		if err != nil {
 			if attempt < maxRetries-1 {
@@ -70,32 +131,35 @@ func downloadPart(url string) ([]byte, error) {
 	return nil, fmt.Errorf("failed after %d retries", maxRetries)
 }
 
+// createTempFilename creates a unique temporary file matching pattern, closes
+// its handle immediately so handles are not leaked (which blocks deletion on
+// Windows), and returns the file path.
+func createTempFilename(pattern string) string {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return ""
+	}
+	name := f.Name()
+	_ = f.Close()
+	return name
+}
+
 func getFilename(set *mpd.AdaptationSet, subExt string) string {
 	if set == nil {
 		if subExt == "" {
 			subExt = "ass"
 		}
-		f, _ := os.CreateTemp("", "crdl-subs-*."+subExt)
-		return f.Name()
+		return createTempFilename("crdl-subs-*." + subExt)
 	}
 	for _, representation := range set.Representations {
 		if representation.Height != nil {
-			f, _ := os.CreateTemp("", "crdl-video-*.mp4")
-			return f.Name()
+			return createTempFilename("crdl-video-*.mp4")
 		} else if representation.Bandwidth != nil {
-			f, _ := os.CreateTemp("", "crdl-audio-*.mp3")
-			return f.Name()
+			return createTempFilename("crdl-audio-*.mp3")
 		}
 	}
 	return ""
 }
-
-// maxBufferedSegments bounds how many segments may be resident in memory at
-// once, counting both in-flight downloads and payloads still waiting to be
-// written. Without it the workers race arbitrarily far ahead of the sequential
-// writer whenever an early segment is slow, which is what exhausted memory on
-// movie-length titles.
-const maxBufferedSegments = maxWorkers * 2
 
 // streamSegments fetches every url concurrently but writes the payloads to w
 // strictly in index order, releasing each one as soon as it has been written.
@@ -137,12 +201,18 @@ func streamSegments(w io.Writer, urls []string, fetch func(string) ([]byte, erro
 	var next atomic.Int64
 	var fetched atomic.Int64
 
+	workers := min(maxWorkers, total)
 	var wg sync.WaitGroup
-	for n := 0; n < maxWorkers; n++ {
+	for n := 0; n < workers; n++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for {
+				select {
+				case <-abort:
+					return
+				default:
+				}
 				select {
 				case slots <- struct{}{}:
 				case <-abort:
@@ -162,6 +232,10 @@ func streamSegments(w io.Writer, urls []string, fetch func(string) ([]byte, erro
 				}
 
 				mu.Lock()
+				if failure != nil {
+					mu.Unlock()
+					return
+				}
 				payload[i] = data
 				ready[i] = true
 				mu.Unlock()
@@ -183,6 +257,7 @@ func streamSegments(w io.Writer, urls []string, fetch func(string) ([]byte, erro
 				cond.Wait()
 			}
 			if failure != nil {
+				clear(payload)
 				mu.Unlock()
 				return
 			}
@@ -191,6 +266,7 @@ func streamSegments(w io.Writer, urls []string, fetch func(string) ([]byte, erro
 			mu.Unlock()
 
 			_, err := w.Write(data)
+			data = nil
 			<-slots
 			if err != nil {
 				fail(fmt.Errorf("writing segment %d: %w", i, err))
@@ -220,17 +296,37 @@ func downloadParts(title string, baseUrl, representationId *string, set *mpd.Ada
 	for i, item := range timeline {
 		urls[i] = buildUrl(*baseUrl, *representationId, *set.SegmentTemplate.Media, &item)
 	}
+	timeline = nil
 
 	filename := getFilename(set, "")
+	if filename == "" {
+		return "", errors.New("failed to create temporary media file")
+	}
+	keepOutput := false
+	defer func() {
+		if !keepOutput {
+			_ = os.Remove(filename)
+		}
+	}()
+
 	encPath := filename + ".enc"
 	encFile, err := os.Create(encPath)
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(encPath)
-	defer encFile.Close()
+	encCleaned := false
+	cleanupEnc := func() {
+		if encCleaned {
+			return
+		}
+		encCleaned = true
+		_ = encFile.Close()
+		_ = os.Remove(encPath)
+	}
+	defer cleanupEnc()
 
-	if _, err = encFile.Write(initData); err != nil {
+	encBuf := bufio.NewWriterSize(encFile, ioBufferSize)
+	if _, err = encBuf.Write(initData); err != nil {
 		return "", fmt.Errorf("writing init segment: %w", err)
 	}
 
@@ -243,13 +339,18 @@ func downloadParts(title string, baseUrl, representationId *string, set *mpd.Ada
 		}
 		return data, err
 	}
-	err = streamSegments(encFile, urls, fetch, func(fetched int64) {
+	err = streamSegments(encBuf, urls, fetch, func(fetched int64) {
 		bar.update(fetched, totalBytes.Load())
 	})
 	bar.finish()
+	urls = nil
 	if err != nil {
 		return "", err
 	}
+	if err = encBuf.Flush(); err != nil {
+		return "", fmt.Errorf("flushing %s: %w", encPath, err)
+	}
+	encBuf = nil
 
 	if _, err = encFile.Seek(0, io.SeekStart); err != nil {
 		return "", fmt.Errorf("rewinding %s: %w", encPath, err)
@@ -259,12 +360,30 @@ func downloadParts(title string, baseUrl, representationId *string, set *mpd.Ada
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	fileClosed := false
+	defer func() {
+		if !fileClosed {
+			_ = file.Close()
+		}
+	}()
 
-	if err = decryptMP4(initData, encFile, keys, file); err != nil {
-		return "", fmt.Errorf("decryptMP4: %w", err)
+	outBuf := bufio.NewWriterSize(file, ioBufferSize)
+	decryptErr := decryptMP4(initData, encFile, keys, outBuf)
+	initData = nil
+	cleanupEnc()
+	if decryptErr != nil {
+		return "", fmt.Errorf("decryptMP4: %w", decryptErr)
+	}
+	if err = outBuf.Flush(); err != nil {
+		return "", fmt.Errorf("flushing %s: %w", filename, err)
+	}
+	outBuf = nil
+	fileClosed = true
+	if err = file.Close(); err != nil {
+		return "", fmt.Errorf("closing %s: %w", filename, err)
 	}
 
+	keepOutput = true
 	return filename, nil
 }
 
@@ -272,7 +391,7 @@ func downloadParts(title string, baseUrl, representationId *string, set *mpd.Ada
 // file. sets is non-nil only for on-demand manifests.
 func downloadAudioTrack(manifest *mpd.MPD, sets []onDemandAdaptationSet, locale, quality string, keys []*widevine.Key) (string, error) {
 	title := "Downloading " + trackTitle(locale) + " audio"
-	if isOnDemand(manifest) {
+	if sets != nil || (manifest != nil && isOnDemand(manifest)) {
 		return downloadOnDemandAdaptation(title, sets, false, quality, keys)
 	}
 	audioSet := manifest.Period[0].AdaptationSets[1]
@@ -286,7 +405,7 @@ func downloadAudioTrack(manifest *mpd.MPD, sets []onDemandAdaptationSet, locale,
 // downloadVideoTrack downloads the video representation into a temporary file.
 // The video track is identical across dubs, so it is downloaded only once.
 func downloadVideoTrack(manifest *mpd.MPD, sets []onDemandAdaptationSet, quality string, keys []*widevine.Key) (string, error) {
-	if isOnDemand(manifest) {
+	if sets != nil || (manifest != nil && isOnDemand(manifest)) {
 		return downloadOnDemandAdaptation("Downloading video", sets, true, quality, keys)
 	}
 	videoSet := manifest.Period[0].AdaptationSets[0]
@@ -311,21 +430,24 @@ func downloadSubs(url, format string) (string, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
 	filename := getFilename(nil, format)
+	if filename == "" {
+		return "", errors.New("failed to create temporary subtitle file")
+	}
 	file, err := os.Create(filename)
 	if err != nil {
+		_ = os.Remove(filename)
 		return "", err
 	}
-	if _, err = file.Write(body); err != nil {
-		file.Close()
+	if _, err = io.Copy(file, resp.Body); err != nil {
+		_ = file.Close()
+		_ = os.Remove(filename)
 		return "", err
 	}
-	file.Close()
+	if err = file.Close(); err != nil {
+		_ = os.Remove(filename)
+		return "", err
+	}
 
 	return filename, nil
 }
@@ -563,6 +685,11 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 				fmt.Printf("Recovered from error: %v\n", r)
 			}
 		}
+
+		// Drop idle HTTP connection buffers and return unused heap pages to
+		// the OS so Task Manager RSS stays low across multi-episode runs.
+		http.DefaultClient.CloseIdleConnections()
+		runtimedebug.FreeOSMemory()
 	}()
 
 	// Fetch selected dubs' playback up front. Captions are per-audio-locale,
@@ -639,22 +766,48 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 	var videoFile string
 
 	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
+		wg        sync.WaitGroup
+		errMu     sync.Mutex
+		firstErr  error
+		abortOnce sync.Once
 	)
+	abortEpisode := make(chan struct{})
 	fail := func(err error) {
+		if err == nil {
+			return
+		}
 		errMu.Lock()
-		if firstErr == nil && err != nil {
+		if firstErr == nil {
 			firstErr = err
 		}
 		errMu.Unlock()
+		abortOnce.Do(func() { close(abortEpisode) })
+	}
+
+	trackSem := make(chan struct{}, maxConcurrentTracks)
+	acquireTrackSlot := func() bool {
+		select {
+		case <-abortEpisode:
+			return false
+		default:
+		}
+		select {
+		case trackSem <- struct{}{}:
+			return true
+		case <-abortEpisode:
+			return false
+		}
 	}
 
 	for j, job := range subJobs {
 		wg.Add(1)
 		go func(j int, job subJob) {
 			defer wg.Done()
+			select {
+			case <-abortEpisode:
+				return
+			default:
+			}
 			file, err := downloadSubs(job.url, job.format)
 			if err != nil {
 				fail(fmt.Errorf("downloading subtitles for %s: %w", trackTitle(job.locale), err))
@@ -665,11 +818,17 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 	}
 
 	for i, version := range versions {
+		episode := episodes[i]
 		wg.Add(1)
-		go func(i int, version audioVersion) {
+		go func(i int, version audioVersion, episode Episode) {
 			defer wg.Done()
 
-			episode := episodes[i]
+			if i > 0 {
+				if !acquireTrackSlot() {
+					return
+				}
+				defer func() { <-trackSem }()
+			}
 
 			manifest, body, err := parseManifest(episode.ManifestURL)
 			if err != nil {
@@ -695,7 +854,10 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 					fail(err)
 					return
 				}
+				manifest = nil
 			}
+			// Raw manifest XML is no longer needed once on-demand ranges are parsed.
+			body = nil
 
 			if i == 0 {
 				// The video and the first audio track share this version's keys,
@@ -707,16 +869,31 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 				}
 				videoCh := make(chan trackResult, 1)
 				go func() {
+					if !acquireTrackSlot() {
+						videoCh <- trackResult{}
+						return
+					}
+					defer func() { <-trackSem }()
 					file, err := downloadVideoTrack(manifest, sets, *videoQuality, keys)
 					videoCh <- trackResult{file, err}
 				}()
 
-				audioFile, err := downloadAudioTrack(manifest, sets, version.locale, *audioQuality, keys)
-				if err != nil {
+				var audioFile string
+				audioAcquired := acquireTrackSlot()
+				if audioAcquired {
+					audioFile, err = downloadAudioTrack(manifest, sets, version.locale, *audioQuality, keys)
+					<-trackSem
+				}
+				if !audioAcquired || err != nil {
+					if err != nil {
+						fail(err)
+					}
 					// Join the video download before unwinding so its progress
-					// bar can't race the deferred cleanup.
-					<-videoCh
-					fail(err)
+					// bar can't race the deferred cleanup, and remove its temp file.
+					video := <-videoCh
+					if video.file != "" {
+						_ = os.Remove(video.file)
+					}
 					return
 				}
 				audioTracks[i] = mediaTrack{file: audioFile, locale: version.locale}
@@ -736,16 +913,42 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 				audioTracks[i] = mediaTrack{file: audioFile, locale: version.locale}
 			}
 
+			manifest = nil
+			sets = nil
+			keys = nil
+
 			if err := deleteStream(version.contentId, episode.Token); err != nil {
 				fmt.Printf("Failed to remove the player stream for %s: %v\n", version.locale, err)
 			}
 			streamsMu.Lock()
 			delete(activeStreams, version.contentId)
 			streamsMu.Unlock()
-		}(i, version)
+		}(i, version, episode)
 	}
 
+	// Release playback metadata maps while tracks download and mux.
+	episodes = nil
+	subtitles = nil
+	captions = nil
+	subJobs = nil
+
 	wg.Wait()
+	// Ensure downloaded temp tracks are cleaned up if any track failed or ffmpeg panics.
+	defer func() {
+		if videoFile != "" {
+			_ = os.Remove(videoFile)
+		}
+		for _, audio := range audioTracks {
+			if audio.file != "" {
+				_ = os.Remove(audio.file)
+			}
+		}
+		for _, sub := range subTracks {
+			if sub.file != "" {
+				_ = os.Remove(sub.file)
+			}
+		}
+	}()
 	if firstErr != nil {
 		panic(firstErr)
 	}
@@ -753,6 +956,8 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 		fmt.Println("Downloaded subtitles!")
 	}
 
+	// Reclaim segment/decryption heap before spawning ffmpeg for muxing.
+	runtimedebug.FreeOSMemory()
 	mergeEverything(videoFile, audioTracks, subTracks, outputFile, info)
 	return nil
 }
