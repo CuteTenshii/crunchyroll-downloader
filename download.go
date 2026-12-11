@@ -762,18 +762,48 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 // of moving on to the next episode and immediately tripping the same rate
 // limit again.
 func downloadEpisodeWithRetry(baseContentId string, info EpisodeInfo, audioLangs, subsLangs, ccLangs []string, videoQuality, audioQuality *string, baseDirectory string) {
+	episode := info.EpisodeMetadata.EpisodeNumber
+	title := info.Title
+
+	emit("episode_start", map[string]any{
+		"id":      baseContentId,
+		"episode": episode,
+		"season":  info.EpisodeMetadata.SeasonNumber,
+		"title":   title,
+	})
+
 	for {
 		err := downloadEpisode(baseContentId, info, audioLangs, subsLangs, ccLangs, videoQuality, audioQuality, baseDirectory)
 		if err == nil {
 			backoff.resetRateLimit()
+			emit("episode_done", map[string]any{
+				"id":      baseContentId,
+				"episode": episode,
+				"ok":      true,
+			})
 			return
 		}
 		if !errors.Is(err, ErrRateLimited) {
+			// Anything that isn't a retryable rate limit is a real failure: flag
+			// it so the process exits non-zero instead of reporting a clean run.
+			noteFailure()
+			emit("episode_done", map[string]any{
+				"id":      baseContentId,
+				"episode": episode,
+				"ok":      false,
+				"error":   err.Error(),
+			})
 			return
 		}
 
 		wait := backoff.rateLimitWait()
 		retryAt := time.Now().Add(wait)
+		emit("rate_limited", map[string]any{
+			"id":         baseContentId,
+			"episode":    episode,
+			"retry_in_s": int(wait.Seconds()),
+			"retry_at":   retryAt.Format(time.RFC3339),
+		})
 		fmt.Printf("Retrying this episode in %s [%s]...\n", wait.Round(time.Second), retryAt.Local().Format(time.Kitchen))
 		time.Sleep(wait)
 	}
@@ -781,6 +811,11 @@ func downloadEpisodeWithRetry(baseContentId string, info EpisodeInfo, audioLangs
 
 func downloadSeason(videoQuality, audioQuality *string, audioLangs, subsLangs, ccLangs []string, episodes []SeasonEpisode, baseDirectory string) {
 	fmt.Printf("Downloading season %v of %s (%v episodes)\n\n", episodes[0].SeasonNumber, episodes[0].SeriesTitle, len(episodes))
+	emit("season_start", map[string]any{
+		"season":   episodes[0].SeasonNumber,
+		"series":   episodes[0].SeriesTitle,
+		"episodes": len(episodes),
+	})
 
 	for _, episode := range episodes {
 		info := EpisodeInfo{
