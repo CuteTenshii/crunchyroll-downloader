@@ -50,6 +50,8 @@ Usage of ./crunchyroll-downloader:
         The "etp_rt" cookie value of your account
   -file string
         Path to a text file with one URL per line
+  -max-streams int
+        How many audio dubs to download at the same time. Each one is a separate Crunchyroll stream, so keep this within your plan's simultaneous-stream limit (Fan: 1, Mega Fan: 4, Ultimate: 6) (default 1)
   -season int
         Season number. Not used if an episode link is entered
   -subs-lang string

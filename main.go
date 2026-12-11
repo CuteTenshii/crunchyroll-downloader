@@ -21,6 +21,7 @@ var (
 	debug         = flag.Bool("debug-manifest", false, "Log raw episode playback JSON and manifest XML")
 	downloadDelay = flag.Duration("download-delay", 0, "Minimum delay between episode downloads, to help avoid Crunchyroll's rate limiting (e.g. \"30s\", \"2m\")")
 	output        = flag.String("output-dir", ".", "Target base path for downloading")
+	maxStreams    = flag.Int("max-streams", 1, "How many audio dubs to download at the same time. Each one is a separate Crunchyroll stream, so keep this within your plan's simultaneous-stream limit (Fan: 1, Mega Fan: 4, Ultimate: 6)")
 )
 
 // backoff spaces out consecutive episode downloads by *downloadDelay. It is
@@ -150,6 +151,7 @@ func main() {
 		os.Exit(1)
 	}
 	backoff = newDownloadBackoff(*downloadDelay)
+	releaseStreamsOnInterrupt()
 
 	if *urlsFile != "" {
 		file, err := os.Open(*urlsFile)

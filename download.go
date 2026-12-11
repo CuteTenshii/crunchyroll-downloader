@@ -528,29 +528,14 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 	// already on disk (returned above) don't burn the wait for nothing.
 	backoff.wait()
 
-	// activeStreams tracks every playback token we open so we can release them
-	// all if anything fails partway through.
-	var (
-		streamsMu     sync.Mutex
-		activeStreams = map[string]string{}
-	)
 	defer func() {
 		// Start the backoff clock as soon as this download is over, success or
 		// not, so a failed/rate-limited attempt doesn't get retried immediately.
 		backoff.done()
 
 		print("Cleaning up...\n")
+		closeAllStreams()
 
-		streamsMu.Lock()
-		streams := activeStreams
-		activeStreams = map[string]string{}
-		streamsMu.Unlock()
-
-		for id, sToken := range streams {
-			if err := deleteStream(id, sToken); err != nil {
-				fmt.Printf("Failed to remove the player stream for %s: %v\n", id, err)
-			}
-		}
 		if r := recover(); r != nil {
 			if e, ok := r.(error); ok {
 				err = e
@@ -565,78 +550,12 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 		}
 	}()
 
-	// Fetch selected dubs' playback up front. Captions are per-audio-locale,
-	// and the first version alone may not contain the requested captions.
-	episodes := make([]Episode, len(versions))
-	selectedGUIDs := make([]string, 0, len(versions))
-	for i, version := range versions {
-		ep, err := getEpisode(version.contentId)
-		if err != nil {
-			panic(err)
-		}
-		episodes[i] = ep
-		selectedGUIDs = append(selectedGUIDs, version.contentId)
-		streamsMu.Lock()
-		activeStreams[version.contentId] = ep.Token
-		streamsMu.Unlock()
-	}
-	if requestsAll(subsLangs) || requestsAll(ccLangs) {
-		// ALL covers the episode, including captions attached to dubs whose
-		// audio was not selected. Keep these playback tokens until the tracks
-		// have downloaded, but do not download their audio streams.
-		for _, guid := range additionalVersionGUIDs(guidByLocale, selectedGUIDs) {
-			ep, fetchErr := getEpisode(guid)
-			if fetchErr != nil {
-				if errors.Is(fetchErr, ErrRateLimited) {
-					panic(fetchErr)
-				}
-				fmt.Printf("! Playback %s is unavailable; skipping its subtitles and captions: %v\n", guid, fetchErr)
-				continue
-			}
-			episodes = append(episodes, ep)
-			streamsMu.Lock()
-			activeStreams[guid] = ep.Token
-			streamsMu.Unlock()
-		}
-	}
-
-	// Merge subtitles and captions across versions. Subtitles (translation
-	// scripts) are usually identical across versions, while captions are the
-	// per-dub transcriptions that only exist on their own version.
-	subtitles, captions := mergeSubtitleAndCaptions(episodes)
-
-	subsLangs = expandLangs(subsLangs, availableSubtitleLangs(subtitles), "en-US")
-	ccLangs = expandLangs(ccLangs, availableSubtitleLangs(captions), "")
-
-	fmt.Printf("Audio locales: %s | Subtitle locales: %s | CC locales: %s\n",
-		strings.Join(audioLangs, ", "), strings.Join(subsLangs, ", "), strings.Join(ccLangs, ", "))
-
-	subsLangs = filterAvailableLangs(subsLangs, subtitles, "Subtitle", info.EpisodeMetadata.EpisodeNumber)
-	ccLangs = filterAvailableLangs(ccLangs, captions, "Closed caption", info.EpisodeMetadata.EpisodeNumber)
-
-	// Build the list of subtitle and caption downloads.
-	type subJob struct {
-		url    string
-		format string
-		locale string
-		isCC   bool
-	}
-	var subJobs []subJob
-	for _, locale := range subsLangs {
-		sub := subtitles[locale]
-		subJobs = append(subJobs, subJob{url: sub.URL, format: sub.Format, locale: locale})
-	}
-	for _, locale := range ccLangs {
-		cc := captions[locale]
-		subJobs = append(subJobs, subJob{url: cc.URL, format: cc.Format, locale: locale, isCC: true})
-	}
-
-	// Download every subtitle, every audio dub and the video track concurrently.
-	// Each dub has its own playback token and license keys, so they no longer
-	// need to be serialized behind a single global key set.
-	subTracks := make([]mediaTrack, len(subJobs))
-	audioTracks := make([]mediaTrack, len(versions))
-	var videoFile string
+	// Every dub is its own playback stream, and Crunchyroll limits how many
+	// streams an account may have open at once (one on the cheapest plan).
+	// streamSlots caps how many dubs are downloaded at the same time; each
+	// stream is opened right before its tracks download and released right
+	// after.
+	streamSlots := make(chan struct{}, max(1, *maxStreams))
 
 	var (
 		wg       sync.WaitGroup
@@ -650,26 +569,33 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 		}
 		errMu.Unlock()
 	}
-
-	for j, job := range subJobs {
-		wg.Add(1)
-		go func(j int, job subJob) {
-			defer wg.Done()
-			file, err := downloadSubs(job.url, job.format)
-			if err != nil {
-				fail(fmt.Errorf("downloading subtitles for %s: %w", trackTitle(job.locale), err))
-				return
-			}
-			subTracks[j] = mediaTrack{file: file, locale: job.locale, format: job.format, isCC: job.isCC}
-		}(j, job)
+	failed := func() bool {
+		errMu.Lock()
+		defer errMu.Unlock()
+		return firstErr != nil
 	}
+
+	episodes := make([]Episode, len(versions))
+	audioTracks := make([]mediaTrack, len(versions))
+	var videoFile string
 
 	for i, version := range versions {
 		wg.Add(1)
 		go func(i int, version audioVersion) {
 			defer wg.Done()
+			streamSlots <- struct{}{}
+			defer func() { <-streamSlots }()
+			if failed() {
+				return
+			}
 
-			episode := episodes[i]
+			episode, err := openStream(version.contentId)
+			if err != nil {
+				fail(err)
+				return
+			}
+			defer closeStream(version.contentId)
+			episodes[i] = episode
 
 			manifest, body, err := parseManifest(episode.ManifestURL)
 			if err != nil {
@@ -699,8 +625,7 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 
 			if i == 0 {
 				// The video and the first audio track share this version's keys,
-				// so they download concurrently with each other and everything
-				// else.
+				// so they download concurrently with each other.
 				type trackResult struct {
 					file string
 					err  error
@@ -735,14 +660,80 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 				}
 				audioTracks[i] = mediaTrack{file: audioFile, locale: version.locale}
 			}
-
-			if err := deleteStream(version.contentId, episode.Token); err != nil {
-				fmt.Printf("Failed to remove the player stream for %s: %v\n", version.locale, err)
-			}
-			streamsMu.Lock()
-			delete(activeStreams, version.contentId)
-			streamsMu.Unlock()
 		}(i, version)
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		panic(firstErr)
+	}
+
+	selectedGUIDs := make([]string, 0, len(versions))
+	for _, version := range versions {
+		selectedGUIDs = append(selectedGUIDs, version.contentId)
+	}
+	if requestsAll(subsLangs) || requestsAll(ccLangs) {
+		// ALL covers the episode, including captions attached to dubs whose
+		// audio was not selected. Only their subtitle lists are needed, so each
+		// of these streams is released as soon as it has been read.
+		for _, guid := range additionalVersionGUIDs(guidByLocale, selectedGUIDs) {
+			ep, fetchErr := openStream(guid)
+			if fetchErr != nil {
+				if errors.Is(fetchErr, ErrRateLimited) {
+					panic(fetchErr)
+				}
+				fmt.Printf("! Playback %s is unavailable; skipping its subtitles and captions: %v\n", guid, fetchErr)
+				continue
+			}
+			closeStream(guid)
+			episodes = append(episodes, ep)
+		}
+	}
+
+	// Merge subtitles and captions across versions. Subtitles (translation
+	// scripts) are usually identical across versions, while captions are the
+	// per-dub transcriptions that only exist on their own version.
+	subtitles, captions := mergeSubtitleAndCaptions(episodes)
+
+	subsLangs = expandLangs(subsLangs, availableSubtitleLangs(subtitles), "en-US")
+	ccLangs = expandLangs(ccLangs, availableSubtitleLangs(captions), "")
+
+	fmt.Printf("Audio locales: %s | Subtitle locales: %s | CC locales: %s\n",
+		strings.Join(audioLangs, ", "), strings.Join(subsLangs, ", "), strings.Join(ccLangs, ", "))
+
+	subsLangs = filterAvailableLangs(subsLangs, subtitles, "Subtitle", info.EpisodeMetadata.EpisodeNumber)
+	ccLangs = filterAvailableLangs(ccLangs, captions, "Closed caption", info.EpisodeMetadata.EpisodeNumber)
+
+	// Build the list of subtitle and caption downloads.
+	type subJob struct {
+		url    string
+		format string
+		locale string
+		isCC   bool
+	}
+	var subJobs []subJob
+	for _, locale := range subsLangs {
+		sub := subtitles[locale]
+		subJobs = append(subJobs, subJob{url: sub.URL, format: sub.Format, locale: locale})
+	}
+	for _, locale := range ccLangs {
+		cc := captions[locale]
+		subJobs = append(subJobs, subJob{url: cc.URL, format: cc.Format, locale: locale, isCC: true})
+	}
+
+	// Subtitle files are plain CDN downloads, so they don't need an open stream.
+	subTracks := make([]mediaTrack, len(subJobs))
+	for j, job := range subJobs {
+		wg.Add(1)
+		go func(j int, job subJob) {
+			defer wg.Done()
+			file, err := downloadSubs(job.url, job.format)
+			if err != nil {
+				fail(fmt.Errorf("downloading subtitles for %s: %w", trackTitle(job.locale), err))
+				return
+			}
+			subTracks[j] = mediaTrack{file: file, locale: job.locale, format: job.format, isCC: job.isCC}
+		}(j, job)
 	}
 
 	wg.Wait()
